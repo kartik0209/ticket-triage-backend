@@ -8,9 +8,6 @@ export default [
       globals: {
         ...globals.node,
         STATUS_CODES: "readonly",
-        STATUS_MESSAGES: "readonly",
-        PROCESS_STATUS: "readonly",
-        FLOW_TYPE: "readonly",
       },
     },
     rules: {

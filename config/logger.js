@@ -12,7 +12,7 @@ const logFormat = winston.format.combine(
 const logger = winston.createLogger({
   level: process.env.LOG_LEVEL || "info",
   format: logFormat,
-  defaultMeta: { service: "kokonut-backend" },
+  defaultMeta: { service: "ticket-triage-backend" },
   transports: [
     // Write all logs to console in development
     new winston.transports.Console({
@@ -72,20 +72,7 @@ const requestLogger = (req, res, next) => {
   next();
 };
 
-// Error logging middleware
-const errorLogger = (err, req, res, next) => {
-  logger.error("Unhandled Error", {
-    error: err.message,
-    stack: err.stack,
-    url: req.url,
-    method: req.method,
-    ip: req.ip,
-  });
-  next(err);
-};
-
 module.exports = {
   logger,
   requestLogger,
-  errorLogger,
 };

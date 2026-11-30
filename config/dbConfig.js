@@ -1,50 +1,37 @@
-const mongoose = require("mongoose");
+const { Pool } = require("pg");
+const { logger } = require("./logger");
 
-// MongoDB connection options
-const mongoOptions = {
-  maxPoolSize: 10,
-  serverSelectionTimeoutMS: 5000,
-  socketTimeoutMS: 45000,
-  family: 4,
-  bufferCommands: false,
-};
-
-const connectDB = async () => {
-  try {
-    const mongoURI = process.env.MONGODB_URI || "mongodb://localhost:27017/boson-water-supply"
-    console.log("==============>",mongoURI)
-    await mongoose.connect(mongoURI, mongoOptions);
-    console.log("✅ MongoDB connection established successfully");
-    console.log("NODE_ENV:", process.env.NODE_ENV);
-
-    // Connection events
-    mongoose.connection.on('error', (err) => {
-      console.error('MongoDB connection error:', err);
-    });
-
-    mongoose.connection.on('disconnected', () => {
-      console.log('MongoDB disconnected');
-    });
-
-  } catch (error) {
-    console.log(error);
-    console.log("⚠️  MongoDB not available - running in development mode without database");
-    console.log("💡 To enable database features, start MongoDB and update your .env file");
-    console.log("🔧 Server will start without database connection");
-    // Don't exit in development mode - continue without database
-  }
-};
-
-// Graceful shutdown
-process.on("SIGINT", async () => {
-  try {
-    await mongoose.connection.close();
-    console.log("MongoDB connection closed");
-    process.exit(0);
-  } catch (error) {
-    console.error("Error closing MongoDB connection:", error);
-    process.exit(1);
-  }
+// PostgreSQL connection pool
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL || "postgres://postgres:postgres@localhost:5432/ticket_triage",
+  max: parseInt(process.env.DB_POOL_MAX, 10) || 10,
+  connectionTimeoutMillis: 5000,
+  idleTimeoutMillis: 30000,
 });
 
-module.exports = { mongoose, connectDB };
+// Errors on idle clients (e.g. the DB restarts) must not crash the process
+pool.on("error", (err) => {
+  logger.error("PostgreSQL pool error", { error: err.message });
+});
+
+// Fails fast at startup if the database is unreachable
+const connectDB = async () => {
+  try {
+    await pool.query("SELECT 1");
+  } catch (err) {
+    // Connection-refused errors are AggregateErrors with an empty message; fall back to the code
+    throw new Error(`Could not connect to PostgreSQL: ${err.message || err.code}`);
+  }
+  logger.info("PostgreSQL connection established successfully");
+};
+
+const isDBHealthy = async () => {
+  try {
+    await pool.query("SELECT 1");
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+module.exports = { pool, connectDB, isDBHealthy };
