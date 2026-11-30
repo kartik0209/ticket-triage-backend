@@ -1,0 +1,9 @@
+/node_modules
+/.env
+/.env.local
+# /scripts
+/json
+/db-backup
+
+/.claude
+CLAUDE.md
