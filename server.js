@@ -4,20 +4,12 @@ const dotenv = require("dotenv");
 // Load environment variables
 dotenv.config({ path: path.resolve(process.cwd(), ".env"), quiet: true });
 
-require("./config/globals");
-
-const express = require("express");
-const router = require("./routes");
-const { setupMiddleware, setupErrorHandlers } = require("./middleware");
+// Required after dotenv so the database pool sees DATABASE_URL
+const app = require("./app");
 const { pool, connectDB } = require("./config/dbConfig");
 const { logger } = require("./config/logger");
 
-const app = express();
 const PORT = process.env.PORT || 7000;
-
-setupMiddleware(app);
-app.use("/api", router);
-setupErrorHandlers(app);
 
 const start = async () => {
   await connectDB();
