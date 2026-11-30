@@ -1,5 +1,30 @@
-# Local PostgreSQL for development: `npm run db:up`, then `npm run migrate`.
-# The api and worker services are added in a later phase.
+# The whole service with one command:
+#
+#   docker compose up --build
+#
+# Starts PostgreSQL, applies the migrations, then runs the API on
+# http://localhost:7000 and one worker. It uses the fake model by default, so no
+# API key is needed. More workers: docker compose up --build --scale worker=3
+#
+# Settings come from your shell or from .env in this folder (only the variables
+# named below; DATABASE_URL always points at the db container).
+
+x-app: &app
+  build: .
+  image: ticket-triage-backend:local
+  environment: &app-env
+    NODE_ENV: production
+    DATABASE_URL: postgres://postgres:postgres@db:5432/ticket_triage
+    API_KEY: ${API_KEY:-local-dev-api-key-change-me}
+    SUBMIT_RATE_LIMIT_PER_MINUTE: ${SUBMIT_RATE_LIMIT_PER_MINUTE:-30}
+    LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+    LLM_MODEL: ${LLM_MODEL:-openai/gpt-5-mini}
+    OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+    JEV_MODEL: ${JEV_MODEL:-typesafe/jev-1.14}
+    JEV_MIN_CONFIDENCE: ${JEV_MIN_CONFIDENCE:-0.5}
+    FAKE_LATENCY_MS: ${FAKE_LATENCY_MS:-0}
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+
 services:
   db:
     image: postgres:17-alpine
@@ -16,6 +41,42 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # Runs once, applies any new migrations, then exits
+  migrate:
+    <<: *app
+    command: ["node", "db/migrate.js"]
+    healthcheck:
+      disable: true
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    environment:
+      <<: *app-env
+      PORT: "7000"
+    ports:
+      - "7000:7000"
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *app
+    command: ["node", "worker/index.js"]
+    # The image's health check calls the API, which the worker does not serve
+    healthcheck:
+      disable: true
+    # Gives the worker time to finish tickets in progress on shutdown
+    stop_grace_period: 40s
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   pgdata:

@@ -19,6 +19,10 @@ const formatTicket = (row, { includeBody = true } = {}) => ({
       triagedAt: row.triaged_at,
     }
     : null,
+  // Only the single-ticket query loads usage; the list leaves it out to stay cheap
+  ...(row.model_calls !== undefined && {
+    usage: { modelCalls: row.model_calls, inputTokens: row.input_tokens, outputTokens: row.output_tokens },
+  }),
   attempts: row.attempts,
   nextAttemptAt: row.status === TICKET_STATUS.PENDING ? row.next_attempt_at : null,
   lastError: row.last_error,

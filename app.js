@@ -3,13 +3,20 @@
 require("./config/globals");
 
 const express = require("express");
-const router = require("./routes");
+const { createRouter } = require("./routes");
 const { setupMiddleware, setupErrorHandlers } = require("./middleware");
+const { loadApiConfig } = require("./config/apiConfig");
 
-const app = express();
+/** Throws if the API settings (e.g. API_KEY) are missing or invalid. */
+const createApp = (env = process.env) => {
+  const config = loadApiConfig(env);
+  const app = express();
 
-setupMiddleware(app);
-app.use("/api", router);
-setupErrorHandlers(app);
+  setupMiddleware(app);
+  app.use("/api", createRouter(config));
+  setupErrorHandlers(app);
 
-module.exports = app;
+  return app;
+};
+
+module.exports = { createApp };

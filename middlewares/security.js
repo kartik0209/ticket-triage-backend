@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 
@@ -18,24 +19,45 @@ const securityHeaders = helmet({
   },
 });
 
-// Rate limiting middleware factory
-const createRateLimit = (windowMs, max, message) => {
-  return rateLimit({
+/**
+ * Rate limiting middleware factory. Over the limit it responds 429 with a
+ * Retry-After header saying how many seconds to wait.
+ *
+ * The counts live in this process's memory: fine for one API server. With
+ * several servers behind a load balancer, each would count separately, so a
+ * shared store (Redis, or a Postgres table) would be needed.
+ */
+const createRateLimit = ({ windowMs, limit, message, keyGenerator }) =>
+  rateLimit({
     windowMs,
-    max,
-    standardHeaders: true,
+    limit,
+    keyGenerator,
+    standardHeaders: "draft-8", // RateLimit and RateLimit-Policy headers
     legacyHeaders: false,
     handler: (req, res) => {
-      return res.handler.response(
-        STATUS_CODES.TOO_MANY_REQUESTS,
-        message,
-        { retryAfter: Math.ceil(windowMs / 1000) }
-      );
+      const resetAt = req.rateLimit?.resetTime?.getTime?.() ?? Date.now() + windowMs;
+      const retryAfterSeconds = Math.max(1, Math.ceil((resetAt - Date.now()) / 1000));
+      res.set("Retry-After", String(retryAfterSeconds));
+      return res.handler.response(STATUS_CODES.TOO_MANY_REQUESTS, message, { retryAfterSeconds });
     },
   });
-};
+
+/**
+ * Limits ticket submissions per API key, not per IP: several of a client's
+ * servers may share one IP, and one client should not use up another's
+ * allowance. Keys are hashed so raw keys are never kept in memory.
+ * Runs after requireApiKey, so the key is known to be valid.
+ */
+const createSubmitRateLimit = (perMinute) =>
+  createRateLimit({
+    windowMs: 60_000,
+    limit: perMinute,
+    message: `Too many tickets submitted: the limit is ${perMinute} per minute. Try again later.`,
+    keyGenerator: (req) => crypto.createHash("sha256").update(req.get("X-API-Key") || "").digest("hex"),
+  });
 
 module.exports = {
   securityHeaders,
   createRateLimit,
+  createSubmitRateLimit,
 };

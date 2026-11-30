@@ -14,7 +14,7 @@
     "lint": "eslint .",
     "lint:fix": "eslint --fix .",
     "test": "node --test \"tests/**/*.test.js\"",
-    "test:unit": "node --test \"tests/triage/*.test.js\" \"tests/worker/*.test.js\"",
+    "test:unit": "node --test \"tests/triage/*.test.js\" \"tests/worker/*.test.js\" \"tests/middleware/*.test.js\"",
     "test:integration": "node --test \"tests/integration/*.test.js\"",
     "logs": "tail -f logs/combined.log",
     "logs:error": "tail -f logs/error.log"

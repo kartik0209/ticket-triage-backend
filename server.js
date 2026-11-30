@@ -5,13 +5,15 @@ const dotenv = require("dotenv");
 dotenv.config({ path: path.resolve(process.cwd(), ".env"), quiet: true });
 
 // Required after dotenv so the database pool sees DATABASE_URL
-const app = require("./app");
+const { createApp } = require("./app");
 const { pool, connectDB } = require("./config/dbConfig");
 const { logger } = require("./config/logger");
 
 const PORT = process.env.PORT || 7000;
 
 const start = async () => {
+  // Checks the settings first: no API_KEY means no server, never an unprotected one
+  const app = createApp(process.env);
   await connectDB();
 
   const server = app.listen(PORT, () => {

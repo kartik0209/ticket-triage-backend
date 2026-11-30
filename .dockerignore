@@ -4,5 +4,8 @@ npm-debug.log
 .env
 .git
 .gitignore
+.claude
+CLAUDE.md
+logs
 docker-compose.yml
 Dockerfile

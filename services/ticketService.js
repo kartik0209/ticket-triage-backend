@@ -22,8 +22,21 @@ const createTicket = async ({ subject, body, customerEmail }) => {
   return rows[0];
 };
 
+/** One ticket, plus its model usage (calls and tokens, including failed calls). */
 const getTicketById = async (id) => {
-  const { rows } = await pool.query(`SELECT ${TICKET_COLUMNS} FROM tickets WHERE id = $1`, [id]);
+  const { rows } = await pool.query(
+    `SELECT ${TICKET_COLUMNS}, usage.model_calls, usage.input_tokens, usage.output_tokens
+     FROM tickets
+     LEFT JOIN LATERAL (
+       SELECT count(*)::int AS model_calls,
+              coalesce(sum(input_tokens), 0)::int AS input_tokens,
+              coalesce(sum(output_tokens), 0)::int AS output_tokens
+       FROM llm_calls
+       WHERE llm_calls.ticket_id = tickets.id
+     ) AS usage ON true
+     WHERE tickets.id = $1`,
+    [id]
+  );
   return rows[0] || null;
 };
 

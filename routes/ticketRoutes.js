@@ -1,5 +1,6 @@
 const express = require("express");
 const validate = require("../middlewares/validate");
+const { createSubmitRateLimit } = require("../middlewares/security");
 const { createTicket, getTicket, listTickets } = require("../controllers/ticketController");
 const {
   createTicketSchema,
@@ -7,10 +8,15 @@ const {
   listTicketsQuerySchema,
 } = require("../validators/ticketValidator");
 
-const router = express.Router();
+const createTicketRoutes = ({ submitRateLimitPerMinute }) => {
+  const router = express.Router();
 
-router.post("/", validate({ body: createTicketSchema }), createTicket);
-router.get("/", validate({ query: listTicketsQuerySchema }), listTickets);
-router.get("/:id", validate({ params: ticketIdParamsSchema }), getTicket);
+  // The rate limit runs before validation, so invalid requests count too
+  router.post("/", createSubmitRateLimit(submitRateLimitPerMinute), validate({ body: createTicketSchema }), createTicket);
+  router.get("/", validate({ query: listTicketsQuerySchema }), listTickets);
+  router.get("/:id", validate({ params: ticketIdParamsSchema }), getTicket);
 
-module.exports = router;
+  return router;
+};
+
+module.exports = { createTicketRoutes };
