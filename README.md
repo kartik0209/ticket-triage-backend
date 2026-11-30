@@ -88,6 +88,24 @@ OPENROUTER_API_KEY=sk-or-...
 LLM_MODEL=openai/gpt-5-mini
 ```
 
+### Deploying with one service (e.g. Render's free plan)
+
+Normally the API and the worker are separate processes. Hosts whose free plan only allows one web service (Render has no free background workers) can run both in one process with `RUN_WORKER=true`.
+
+On Render: **New → Web Service** from this repository (it builds the `Dockerfile`), and set these environment variables:
+
+| Variable | Value |
+|---|---|
+| `DATABASE_URL` | The **Internal Database URL** of your Render PostgreSQL (or the external URL with `?sslmode=verify-full`) |
+| `API_KEY` | A long random key (see `env.example` for a command that generates one) |
+| `NODE_ENV` | `production` (hides internal error details) |
+| `RUN_WORKER` | `true` |
+| `LLM_PROVIDER` | `fake`, or `openrouter` / `jev` together with `OPENROUTER_API_KEY` and `LLM_MODEL` |
+
+Do not set `PORT`: Render provides it. Set the health check path to `/api/health`, and apply the migrations once from your machine with `DATABASE_URL` pointing at the database: `npm run migrate`.
+
+**Trade-off:** a free web service sleeps after 15 minutes without requests, and the worker inside it sleeps too. A new ticket submission wakes the service (the first request then takes up to about a minute), and the worker triages everything still pending. In production I would run the worker as its own always-on service (`node worker/index.js`, same environment variables), which needs no code change.
+
 ---
 
 ## Running the tests
@@ -159,6 +177,8 @@ pending ──claim──► processing ──valid result───────�
 
 All responses share one shape: `{ "status": <http code>, "message": "...", "data": ... }`.
 Ticket and usage endpoints need an `X-API-Key` header. Health checks are public.
+
+**Postman:** import [postman/ticket-triage-api.postman_collection.json](postman/ticket-triage-api.postman_collection.json). It has every endpoint, example tickets, the simulated failures and the error cases, each with a status check, and sends the API key automatically. Set the `baseUrl` and `apiKey` collection variables first.
 
 | Method | Endpoint | Description | Success | Errors |
 |---|---|---|---|---|
@@ -434,6 +454,7 @@ All settings come from environment variables (`.env` locally). Everything has a 
 | `WORKER_MAX_ATTEMPTS` | `5` | Tries before `failed` |
 | `TRIAGE_MAX_ATTEMPTS` | `3` | Model calls per try when replies are unusable |
 | `RETRY_BASE_DELAY_MS` / `RETRY_MAX_DELAY_MS` | `5000` / `600000` | Backoff range |
+| `RUN_WORKER` | `false` | `true` also runs the worker inside the API process (one-service hosting) |
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` |
 
 The API and the worker refuse to start with a clear message when a required setting is missing or invalid, for example no `API_KEY`, or `LLM_PROVIDER=openrouter` without `OPENROUTER_API_KEY`.
