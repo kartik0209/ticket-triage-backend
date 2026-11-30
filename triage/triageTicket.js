@@ -35,7 +35,8 @@ const triageTicket = async (
     let reply;
 
     try {
-      reply = await provider.complete({ messages, jsonSchema: TRIAGE_JSON_SCHEMA });
+      // Chat providers use `messages`; decision providers like Jev use `ticket` directly
+      reply = await provider.complete({ messages, jsonSchema: TRIAGE_JSON_SCHEMA, ticket: { subject, body } });
     } catch (err) {
       await onCall({
         outcome: err instanceof PermanentProviderError ? "permanent_error" : "transient_error",
@@ -53,6 +54,8 @@ const triageTicket = async (
     };
 
     try {
+      // A provider can itself report that its answer is not trustworthy (e.g. Jev refused or was unsure)
+      if (reply.problem) throw new InvalidOutputError(reply.problem);
       const result = parseTriageOutput(reply.text);
       await onCall({ ...call, outcome: "success" });
       return { outcome: "triaged", result, attempts: attempt, ...meta };
