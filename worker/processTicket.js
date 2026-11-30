@@ -20,6 +20,25 @@ const processTicket = async (ticket, { provider, config, logger }) => {
     return;
   }
 
+  // Same text, same model, same prompt version already triaged: reuse it, no model call
+  const cached = await queue.findCachedResult({
+    contentHash: ticket.content_hash,
+    model: provider.model,
+    promptVersion: PROMPT_VERSION,
+  });
+
+  if (cached) {
+    const saved = await queue.markTriaged(ticket, {
+      result: cached,
+      source: "cache",
+      model: provider.model,
+      promptVersion: PROMPT_VERSION,
+    });
+    if (saved) log.info("Ticket triaged from cache, no model call", cached);
+    else log.warn("Lease expired before the cached result was saved; another worker owns this ticket now");
+    return;
+  }
+
   // Usage tracking must never break triage, so a failed insert is only logged
   const recordCall = async (call) => {
     try {

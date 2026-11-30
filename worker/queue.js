@@ -55,14 +55,48 @@ const finishClaim = async (ticket, setClause, values) => {
   return rowCount === 1;
 };
 
-const markTriaged = (ticket, { result, source, model, promptVersion }) =>
-  finishClaim(
-    ticket,
-    `status = 'triaged', category = $3, priority = $4, summary = $5,
-     triage_source = $6, triage_model = $7, prompt_version = $8,
-     triaged_at = now(), last_error = NULL`,
-    [result.category, result.priority, result.summary, source, model, promptVersion]
+/**
+ * A result already produced for the same text by the same model with the same
+ * prompt version, or null. Only validated results are ever stored in the cache.
+ */
+const findCachedResult = async ({ contentHash, model, promptVersion }) => {
+  const { rows } = await pool.query(
+    `SELECT category, priority, summary
+     FROM triage_cache
+     WHERE content_hash = $1 AND model = $2 AND prompt_version = $3`,
+    [contentHash, model, promptVersion]
   );
+  return rows[0] || null;
+};
+
+/**
+ * Saves a validated result on the ticket (same fence as finishClaim). When the
+ * result came from the model (source 'llm'), it is also added to the cache.
+ * Both writes are one statement, so they succeed or fail together, and the
+ * cache is only written if the ticket was actually saved.
+ */
+const markTriaged = async (ticket, { result, source, model, promptVersion }) => {
+  const { rows } = await pool.query(
+    `WITH saved AS (
+       UPDATE tickets
+       SET status = 'triaged', category = $3, priority = $4, summary = $5,
+           triage_source = $6, triage_model = $7, prompt_version = $8,
+           triaged_at = now(), last_error = NULL,
+           lock_token = NULL, locked_until = NULL
+       WHERE id = $1 AND lock_token = $2 AND status = 'processing'
+       RETURNING content_hash
+     ),
+     cached AS (
+       INSERT INTO triage_cache (content_hash, model, prompt_version, category, priority, summary)
+       SELECT content_hash, $7, $8, $3, $4, $5 FROM saved
+       WHERE $6 = 'llm'
+       ON CONFLICT (content_hash, model, prompt_version) DO NOTHING
+     )
+     SELECT count(*)::int AS saved FROM saved`,
+    [ticket.id, ticket.lock_token, result.category, result.priority, result.summary, source, model, promptVersion]
+  );
+  return rows[0].saved === 1;
+};
 
 const markNeedsReview = (ticket, reason) =>
   finishClaim(ticket, "status = 'needs_review', last_error = $3", [shorten(reason)]);
@@ -102,6 +136,7 @@ const recordLlmCall = async ({ ticketId, provider, model, promptVersion, call })
 
 module.exports = {
   claimTickets,
+  findCachedResult,
   markTriaged,
   markNeedsReview,
   markFailed,
