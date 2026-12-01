@@ -330,15 +330,19 @@ Returns `{ "items": [...], "nextCursor": "..." }`; `nextCursor` is `null` on the
 
 ## Key decisions and trade-offs
 
-### 1. Which model, and how the prompt is designed
+### 1. Which models, and how the prompt is designed
 
-**Three providers behind one interface**, chosen with `LLM_PROVIDER`:
+**Models at a glance.** All real models are called through [OpenRouter](https://openrouter.ai), so one API key covers them all and each model is a single setting. `LLM_PROVIDER` chooses the set:
 
-| Provider | Category + priority | Summary | Why |
-|---|---|---|---|
-| `fake` (default) | Keyword rules | Template | Runs everything, including the tests, with no key and no cost; simulates failures on demand |
-| `openrouter` | GPT-5 mini | GPT-5 mini | One call does everything; simplest real setup |
-| `jev` | TypeSafe Jev 1.14 | GPT-5 mini | Category and priority come with a confidence score |
+| Job | Model | Used with | Why this model | Cost per 1,000 tickets (measured) |
+|---|---|---|---|---|
+| Category, priority and summary in one call | `openai/gpt-5-mini` (`LLM_MODEL`) | `LLM_PROVIDER=openrouter` | A small task needs a small, cheap model; strict JSON-schema output; every live test answer correct and valid on the first try | ~$0.35 |
+| Category and priority | `typesafe/jev-1.14` (`JEV_MODEL`, pinned) | `LLM_PROVIDER=jev` (**the live deployment**) | A decision model: it can only pick from our options, and it says how confident it is | ~$0.03 |
+| Summary, next to Jev | `openai/gpt-5-mini` (`LLM_MODEL`) | `LLM_PROVIDER=jev` | Jev cannot write text | ~$0.27 |
+| Duplicate detection (embeddings) | `qwen/qwen3-embedding-8b` (`OPENROUTER_EMBEDDING_MODEL`) | `openrouter` and `jev` | Top-ranked multilingual embedding model at its release, 100+ languages, very cheap, open weights | ~$0.0002 |
+| Everything, offline | Built-in keyword classifier and fake embedder | `LLM_PROVIDER=fake` (**default**) | No API key or cost; deterministic for tests; simulates every failure on demand | free |
+
+The reasons for each are below.
 
 **Why GPT-5 mini (through OpenRouter):** sorting a ticket into one of five categories and four priorities and writing one sentence is a small task, so a small, cheap model is enough. GPT-5 mini supports strict JSON-schema output, costs $0.25 per million input and $2 per million output tokens, and in a live run of sample tickets (including two prompt-injection attempts and a Spanish ticket) every answer was correct and valid on the first try. It is a reasoning model, so it runs with `LLM_REASONING_EFFORT=low`: deep thinking adds cost and latency without helping this task. OpenRouter gives one API key and one request format for many models, so changing the model is a one-line config change (`LLM_MODEL`), which also covers the risk of this model being retired.
 
@@ -355,6 +359,28 @@ Jev cannot write the summary, so GPT-5 mini does that in parallel. Measured hone
 | Total per ticket | ~3 s | ~3.8 s |
 | Cost per 1,000 tickets | ~$0.35 | ~$0.30 (Jev's share ~$0.03) |
 | Confidence score | no | yes |
+
+**Why Qwen3-Embedding-8B for duplicate detection:** an embedding model turns a ticket into a list of numbers that captures its meaning, so two tickets about the same problem end up close together even when they share few words ("charged twice" and "billed me two times"). I chose `qwen/qwen3-embedding-8b` because:
+
+- **Quality:** it ranked first on the multilingual [MTEB](https://huggingface.co/spaces/mteb/leaderboard) benchmark when it was released (June 2025, score 70.58), the standard benchmark for embedding models.
+- **Languages:** it supports more than 100 languages, and customers do not all write in English.
+- **Cost:** about $0.0000002 per ticket in my test, about $0.20 for a million tickets.
+- **Open weights:** it can be run on our own servers later, instead of paying per call, with no lock-in.
+
+I compared it with OpenAI's `text-embedding-3-small` on the same sample tickets:
+
+| Compared with "I was charged twice for my March invoice, please refund…" | `qwen3-embedding-8b` | `text-embedding-3-small` |
+|---|---|---|
+| A follow-up about the same problem | 0.90 | 0.81 |
+| The same problem in completely different words | 0.86 | 0.80 |
+| The same topic but a different problem | 0.60 | 0.47 |
+| Unrelated tickets | 0.36–0.53 | 0.16–0.25 |
+| Cost of embedding these six tickets | $0.0000012 | $0.0000023 |
+| Numbers per embedding | 4,096 | 1,536 |
+
+Both separated duplicates from different problems cleanly; Qwen's scores just sit higher overall, which is why its threshold is 0.80 (see [section 8](#8-duplicate-detection-with-embeddings)). Six examples do not prove one model better than the other; the case for Qwen rests on its benchmark results, languages, price and open weights. The costs of that choice: each embedding is about 16 KB instead of 6 KB, and a call took about twice as long in my test. Neither matters here, because the duplicate check runs alongside triage and only compares a customer's recent tickets, so no vector index is needed. (pgvector's HNSW index only supports up to 2,000 dimensions, so a search across *all* tickets would need a smaller embedding.)
+
+**Why embeddings rather than asking the chat model** "are these two tickets the same?": that would take a model call for every pair of tickets, and it could not be searched in the database. An embedding is computed once per ticket, stored, and compared inside PostgreSQL in milliseconds.
 
 **Prompt design** ([triage/prompt.js](triage/prompt.js)):
 
@@ -456,7 +482,7 @@ A customer who gets no answer often writes again, in different words. The worker
 
 **How it works** ([duplicates/](duplicates/), [worker/queue.js](worker/queue.js)):
 
-1. The worker turns the ticket's subject and body into an **embedding**, a list of numbers that captures meaning, using `qwen/qwen3-embedding-8b` through OpenRouter (4,096 numbers, about $0.0000002 per ticket).
+1. The worker turns the ticket's subject and body into an **embedding**, a list of numbers that captures meaning, using `qwen/qwen3-embedding-8b` through OpenRouter (4,096 numbers, about $0.0000002 per ticket; why this model is explained in [section 1](#1-which-models-and-how-the-prompt-is-designed)).
 2. pgvector finds the **most similar earlier ticket from the same customer** in the last `DUPLICATE_WINDOW_DAYS` (14) days, by cosine similarity, in one SQL query.
 3. If the similarity is at least `DUPLICATE_SIMILARITY_THRESHOLD`, the ticket is **linked** (`duplicate_of`, with the score). It is still triaged as usual, and never merged, closed or deleted: a person decides what to do with it.
 
