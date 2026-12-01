@@ -22,18 +22,24 @@ x-app: &app
     OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
     JEV_MODEL: ${JEV_MODEL:-typesafe/jev-1.14}
     JEV_MIN_CONFIDENCE: ${JEV_MIN_CONFIDENCE:-0.5}
+    OPENROUTER_EMBEDDING_MODEL: ${OPENROUTER_EMBEDDING_MODEL:-qwen/qwen3-embedding-8b}
+    DUPLICATE_DETECTION: ${DUPLICATE_DETECTION:-true}
+    DUPLICATE_SIMILARITY_THRESHOLD: ${DUPLICATE_SIMILARITY_THRESHOLD:-0.8}
+    DUPLICATE_WINDOW_DAYS: ${DUPLICATE_WINDOW_DAYS:-14}
     FAKE_LATENCY_MS: ${FAKE_LATENCY_MS:-0}
     LOG_LEVEL: ${LOG_LEVEL:-info}
 
 services:
   db:
-    image: postgres:17-alpine
+    # PostgreSQL 17 with the pgvector extension (used for duplicate detection)
+    image: pgvector/pgvector:pg17
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: ticket_triage
     ports:
-      - "5432:5432"
+      # Override if a local PostgreSQL already uses 5432: DB_PORT=5433 docker compose up
+      - "${DB_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -59,7 +65,8 @@ services:
       <<: *app-env
       PORT: "7000"
     ports:
-      - "7000:7000"
+      # Override if 7000 is taken (on macOS the AirPlay Receiver uses it): API_PORT=7001 docker compose up
+      - "${API_PORT:-7000}:7000"
     restart: unless-stopped
     depends_on:
       migrate:

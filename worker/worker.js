@@ -7,8 +7,9 @@ const { processTicket } = require("./processTicket");
  * every pollIntervalMs when there is nothing to do.
  *
  * run() resolves after stop() is called and the tickets in progress finish.
+ * `embedder` is optional: without it, duplicate detection is off.
  */
-const createWorker = ({ provider, config, logger }) => {
+const createWorker = ({ provider, embedder = null, config, logger }) => {
   const inFlight = new Set();
   let running = false;
   let wakeUp = null;
@@ -34,7 +35,7 @@ const createWorker = ({ provider, config, logger }) => {
     const tickets = await queue.claimTickets(free, config.leaseSeconds);
 
     for (const ticket of tickets) {
-      const task = processTicket(ticket, { provider, config, logger })
+      const task = processTicket(ticket, { provider, embedder, config, logger })
         .catch((err) => {
           logger.error("Could not finish a ticket; it will be retried when its lease expires", {
             ticketId: ticket.id,
@@ -51,7 +52,12 @@ const createWorker = ({ provider, config, logger }) => {
 
   const run = async () => {
     running = true;
-    logger.info("Worker started", { provider: provider.name, model: provider.model, ...config });
+    logger.info("Worker started", {
+      provider: provider.name,
+      model: provider.model,
+      duplicateDetection: embedder ? embedder.model : "off",
+      ...config,
+    });
 
     while (running) {
       try {

@@ -9,6 +9,7 @@ const { createApp } = require("./app");
 const { pool, connectDB } = require("./config/dbConfig");
 const { logger } = require("./config/logger");
 const { createProvider } = require("./triage/providers");
+const { createEmbedder } = require("./duplicates/embedders");
 const { loadWorkerConfig } = require("./worker/config");
 const { createWorker } = require("./worker/worker");
 
@@ -25,7 +26,12 @@ const start = async () => {
   // never an unprotected one; a bad model setting stops the worker from starting
   const app = createApp(process.env);
   const worker = shouldRunWorker()
-    ? createWorker({ provider: createProvider(process.env), config: loadWorkerConfig(process.env), logger })
+    ? createWorker({
+      provider: createProvider(process.env),
+      embedder: createEmbedder(process.env),
+      config: loadWorkerConfig(process.env),
+      logger,
+    })
     : null;
 
   await connectDB();

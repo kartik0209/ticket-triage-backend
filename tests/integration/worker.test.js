@@ -5,6 +5,7 @@ const queue = require("../../worker/queue");
 const ticketService = require("../../services/ticketService");
 const { createWorker } = require("../../worker/worker");
 const { createFakeProvider } = require("../../triage/providers/fakeProvider");
+const { createFakeEmbedder, fakeEmbedding, ticketText, FAKE_MODEL } = require("../../duplicates/embedders");
 const { logger } = require("../../config/logger");
 const { runMigrations } = require("../../db/migrate");
 const { computeContentHash } = require("../../utils/contentHash");
@@ -12,8 +13,8 @@ const { computeContentHash } = require("../../utils/contentHash");
 const RESULT = { category: "billing", priority: "high", summary: "The customer was charged twice." };
 const SAVE = { result: RESULT, source: "llm", model: "test-model", promptVersion: "v1" };
 
-const create = (subject = "Charged twice", body = "Refund please.") =>
-  ticketService.createTicket({ subject, body, customerEmail: "qa@example.com" }).then((ticket) => ticket.id);
+const create = (subject = "Charged twice", body = "Refund please.", customerEmail = "qa@example.com") =>
+  ticketService.createTicket({ subject, body, customerEmail }).then((ticket) => ticket.id);
 const row = async (id) => (await db.pool.query("SELECT * FROM tickets WHERE id = $1", [id])).rows[0];
 const count = async (sql, params = []) => (await db.pool.query(sql, params)).rows[0].n;
 
@@ -25,11 +26,13 @@ const workerConfig = {
   maxOutputAttempts: 3,
   retryBaseDelayMs: 50,
   retryMaxDelayMs: 200,
+  duplicateThreshold: 0.8,
+  duplicateWindowDays: 14,
 };
 
 // Runs `workers` workers until every given ticket is triaged, needs_review or failed
-const runWorkersUntilDone = async (ids, { workers = 2, provider = createFakeProvider({ latencyMs: 30 }) } = {}) => {
-  const running = Array.from({ length: workers }, () => createWorker({ provider, config: workerConfig, logger }));
+const runWorkersUntilDone = async (ids, { workers = 2, provider = createFakeProvider({ latencyMs: 30 }), embedder = null } = {}) => {
+  const running = Array.from({ length: workers }, () => createWorker({ provider, embedder, config: workerConfig, logger }));
   const runs = running.map((worker) => worker.run());
   const deadline = Date.now() + 60_000;
 
@@ -197,6 +200,85 @@ describe("Queue and workers (real database)", { skip: db.skipReason }, () => {
       assert.equal(saved.status, "failed");
       assert.equal(saved.attempts, workerConfig.maxAttempts);
       assert.match(saved.last_error, /Gave up after 3 attempts/);
+    });
+  });
+
+  describe("duplicate detection (real pgvector queries)", () => {
+    const ORIGINAL = ["Charged twice", "I was charged twice for my March invoice, please refund the extra payment."];
+    const FOLLOW_UP = ["Charged twice", "I was charged twice for my March invoice, please refund the extra payment today."];
+    const vectorOf = ([subject, body]) => fakeEmbedding(ticketText({ subject, body }));
+
+    // Stores an embedding directly, as an earlier duplicate check would have
+    const embed = (id, text, model = FAKE_MODEL) =>
+      db.pool.query("UPDATE tickets SET embedding = $2::vector, embedding_model = $3 WHERE id = $1", [id, JSON.stringify(vectorOf(text)), model]);
+    const findFor = (id, text, model = FAKE_MODEL) =>
+      queue.findMostSimilarEarlierTicket({ ticketId: id, embedding: vectorOf(text), model, windowDays: 14 });
+
+    it("finds the most similar earlier ticket from the same customer", async () => {
+      const original = await create(...ORIGINAL, "anna@example.com");
+      const unrelated = await create("Dark mode", "It would be nice to have a dark mode.", "anna@example.com");
+      await create(...ORIGINAL, "someone.else@example.com"); // same text, other customer
+      const followUp = await create(...FOLLOW_UP, "anna@example.com");
+      await embed(original, ORIGINAL);
+      await embed(unrelated, ["Dark mode", "It would be nice to have a dark mode."]);
+
+      const match = await findFor(followUp, FOLLOW_UP);
+      assert.equal(match.id, original);
+      assert.ok(match.similarity >= 0.8, `similarity ${match.similarity}`);
+    });
+
+    it("ignores other customers, later tickets, old tickets, other models and tickets that are duplicates themselves", async () => {
+      const followUp = await create(...FOLLOW_UP, "anna@example.com");
+      const otherCustomer = await create(...ORIGINAL, "someone.else@example.com");
+      const later = await create(...ORIGINAL, "anna@example.com");
+      const old = await create(...ORIGINAL, "anna@example.com");
+      const otherModel = await create(...ORIGINAL, "anna@example.com");
+      const alreadyDuplicate = await create(...ORIGINAL, "anna@example.com");
+      for (const id of [otherCustomer, later, old, alreadyDuplicate]) await embed(id, ORIGINAL);
+      await embed(otherModel, ORIGINAL, "some-other-model");
+      // Make every candidate except `later` older than the follow-up, and one of them too old
+      await db.pool.query("UPDATE tickets SET created_at = now() - interval '1 hour' WHERE id = ANY($1)", [[otherCustomer, otherModel, alreadyDuplicate]]);
+      await db.pool.query("UPDATE tickets SET created_at = now() - interval '30 days' WHERE id = $1", [old]);
+      await db.pool.query("UPDATE tickets SET created_at = now() + interval '1 hour' WHERE id = $1", [later]);
+      await db.pool.query("UPDATE tickets SET duplicate_of = $2, duplicate_similarity = 0.9 WHERE id = $1", [alreadyDuplicate, old]);
+
+      assert.equal(await findFor(followUp, FOLLOW_UP), null);
+    });
+
+    it("saving the check is fenced by the lease, like every write during a claim", async () => {
+      await create(...ORIGINAL);
+      const [stale] = await queue.claimTickets(1, 1);
+      await db.sleep(1200);
+      await queue.claimTickets(1, 30);
+
+      const saved = await queue.saveDuplicateCheck(stale, { embedding: vectorOf(ORIGINAL), model: FAKE_MODEL });
+      assert.equal(saved, false);
+      assert.equal((await row(stale.id)).embedding, null);
+    });
+
+    it("end to end: a follow-up from the same customer is linked; other tickets are not", async () => {
+      const embedder = createFakeEmbedder();
+      const original = await create(...ORIGINAL, "anna@example.com");
+      await runWorkersUntilDone([original], { embedder });
+
+      const followUp = await create(...FOLLOW_UP, "anna@example.com");
+      const otherCustomer = await create(...FOLLOW_UP, "someone.else@example.com");
+      const unrelated = await create("Dark mode", "It would be nice to have a dark mode.", "anna@example.com");
+      const outage = await create("Login", "I cannot log in [[fake:no-embedding]]", "anna@example.com");
+      await runWorkersUntilDone([followUp, otherCustomer, unrelated, outage], { embedder });
+
+      const linked = await row(followUp);
+      assert.equal(linked.duplicate_of, original);
+      assert.ok(linked.duplicate_similarity >= 0.8);
+      assert.equal(linked.status, "triaged", "a duplicate is still triaged");
+      assert.equal((await row(otherCustomer)).duplicate_of, null);
+      assert.equal((await row(unrelated)).duplicate_of, null);
+
+      const failed = await row(outage);
+      assert.equal(failed.status, "triaged", "an embedding outage must not block triage");
+      assert.equal(failed.embedding, null);
+      const embeddingCalls = await count("SELECT count(*)::int AS n FROM llm_calls WHERE purpose = 'embedding'");
+      assert.equal(embeddingCalls, 5);
     });
   });
 });

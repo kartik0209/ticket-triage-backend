@@ -43,6 +43,11 @@ const listTicketsQuerySchema = z.strictObject({
   status: z.enum(TICKET_STATUSES, oneOf("status", TICKET_STATUSES)).optional(),
   category: z.enum(CATEGORIES, oneOf("category", CATEGORIES)).optional(),
   priority: z.enum(PRIORITIES, oneOf("priority", PRIORITIES)).optional(),
+  // true: only likely duplicates; false: hide them
+  isDuplicate: z
+    .enum(["true", "false"], "isDuplicate must be true or false")
+    .transform((value) => value === "true")
+    .optional(),
   limit: z.coerce
     .number("limit must be a number")
     .int("limit must be a whole number")

@@ -16,8 +16,10 @@ const SCHEMA = `test_${process.pid}_${Date.now()}`;
 if (TEST_DATABASE_URL) {
   process.env.DATABASE_URL = TEST_DATABASE_URL;
   // node-postgres passes PGOPTIONS to the server: every connection the app's
-  // pool opens uses the test schema, so the app code runs unchanged
-  process.env.PGOPTIONS = `-c search_path=${SCHEMA}`;
+  // pool opens uses the test schema, so the app code runs unchanged. The test
+  // schema comes first, so every table is created and read there; public comes
+  // second only so the shared pgvector extension (its vector type) is found.
+  process.env.PGOPTIONS = `-c search_path=${SCHEMA},public`;
 }
 // Keep test output readable
 process.env.LOG_LEVEL = process.env.TEST_LOG_LEVEL || "error";

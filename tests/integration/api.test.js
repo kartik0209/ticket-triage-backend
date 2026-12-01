@@ -27,6 +27,10 @@ const triage = (id, { category = "billing", priority = "high", summary = "The cu
     [id, category, priority, summary, source]
   );
 
+// Links a ticket to an earlier one, as the worker's duplicate check would
+const linkDuplicate = (id, originalId, similarity = 0.912) =>
+  db.pool.query("UPDATE tickets SET duplicate_of = $2, duplicate_similarity = $3 WHERE id = $1", [id, originalId, similarity]);
+
 const recordCall = (ticketId, outcome, inputTokens, outputTokens) =>
   db.pool.query(
     `INSERT INTO llm_calls (ticket_id, provider, model, prompt_version, outcome, input_tokens, output_tokens)
@@ -179,14 +183,49 @@ describe("Tickets API (real database)", { skip: db.skipReason }, () => {
     });
   });
 
+  describe("likely duplicates", () => {
+    it("are shown on both tickets: duplicateOf on the new one, duplicates on the original", async () => {
+      const original = await createTicket();
+      const followUp = await createTicket({ subject: "Still charged twice" });
+      await linkDuplicate(followUp, original);
+
+      const newer = (await get(`/api/tickets/${followUp}`).expect(200)).body.data;
+      assert.deepEqual(newer.duplicateOf, { id: original, similarity: 0.912 });
+      assert.deepEqual(newer.duplicates, []);
+
+      const older = (await get(`/api/tickets/${original}`).expect(200)).body.data;
+      assert.equal(older.duplicateOf, null);
+      assert.deepEqual(older.duplicates, [followUp]);
+      assert.equal("embedding" in older, false, "the embedding itself is never exposed");
+    });
+
+    it("can be listed or hidden with isDuplicate", async () => {
+      const original = await createTicket();
+      const followUp = await createTicket({ subject: "Still charged twice" });
+      await linkDuplicate(followUp, original);
+
+      const ids = async (isDuplicate) =>
+        (await get("/api/tickets").query({ isDuplicate }).expect(200)).body.data.items.map((item) => item.id);
+      assert.deepEqual(await ids("true"), [followUp]);
+      assert.deepEqual(await ids("false"), [original]);
+      await get("/api/tickets").query({ isDuplicate: "maybe" }).expect(400);
+    });
+  });
+
   describe("GET /api/usage/daily", () => {
-    it("totals model calls, tokens and outcomes per day, with cache hits counted separately", async () => {
+    it("totals model calls, tokens and outcomes per day, with cache hits and duplicates counted separately", async () => {
       const fromModel = await createTicket();
       const fromCache = await createTicket({ subject: "Same text again" });
       const unusable = await createTicket({ subject: "Bad output" });
       await recordCall(fromModel, "success", 500, 60);
       await recordCall(unusable, "invalid_output", 400, 50);
       await recordCall(unusable, "transient_error", 0, 0);
+      await db.pool.query(
+        `INSERT INTO llm_calls (ticket_id, provider, model, outcome, input_tokens, purpose)
+         VALUES ($1, 'fake', 'test-embed', 'success', 30, 'embedding')`,
+        [fromCache]
+      );
+      await linkDuplicate(fromCache, fromModel);
       await triage(fromModel);
       await triage(fromCache, { source: "cache" });
 
@@ -199,12 +238,14 @@ describe("Tickets API (real database)", { skip: db.skipReason }, () => {
       assert.equal(today.date, new Date().toISOString().slice(0, 10));
       assert.deepEqual(today, {
         date: today.date,
-        modelCalls: 3,
-        inputTokens: 900,
+        modelCalls: 4,
+        inputTokens: 930,
         outputTokens: 110,
-        byOutcome: { success: 1, invalidOutput: 1, transientError: 1, permanentError: 0 },
+        byOutcome: { success: 2, invalidOutput: 1, transientError: 1, permanentError: 0 },
+        embeddingCalls: 1,
         ticketsTriaged: 2,
         fromCache: 1,
+        duplicatesLinked: 1,
       });
       assert.ok(earlier.every((day) => day.modelCalls === 0 && day.ticketsTriaged === 0));
     });

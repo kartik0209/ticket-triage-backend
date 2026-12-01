@@ -1,10 +1,10 @@
 # Ticket Triage Service
 
-A backend service that triages customer support tickets with a language model. Customers submit a ticket and get an answer immediately. A background worker asks the model what the ticket is about (**category**), how urgent it is (**priority**) and for a **one-sentence summary**, validates the answer, and stores it. The support team can then fetch and filter tickets with their triage results.
+A backend service that triages customer support tickets with a language model. Customers submit a ticket and get an answer immediately. A background worker asks the model what the ticket is about (**category**), how urgent it is (**priority**) and for a **one-sentence summary**, validates the answer, and stores it. It also flags a ticket that is very similar to a recent one from the same customer and links the two. The support team can then fetch and filter tickets with their triage results.
 
 The focus is on staying **correct when the model is slow, fails, or returns the wrong thing**: invalid output never reaches the database, failed tickets are retried with backoff and never lost, no ticket is processed twice even with many workers, and identical work is never paid for twice.
 
-**Stack:** Node.js 22+, Express 5, PostgreSQL (also used as the job queue), Zod, OpenRouter (GPT-5 mini, optionally TypeSafe's Jev). No queue system, no ORM.
+**Stack:** Node.js 22+, Express 5, PostgreSQL with pgvector (also used as the job queue), Zod, OpenRouter (GPT-5 mini, optionally TypeSafe's Jev, Qwen3 embeddings). No queue system, no ORM.
 
 ---
 
@@ -34,6 +34,8 @@ docker compose up --build
 
 This starts PostgreSQL, applies the migrations, then runs the API on `http://localhost:7000` and one worker. Add workers with `docker compose up --build --scale worker=3`.
 
+If port 7000 or 5432 is already in use (on macOS, the AirPlay Receiver listens on 7000), choose other host ports: `API_PORT=7001 DB_PORT=5433 docker compose up --build`, and use `http://localhost:7001` below.
+
 Submit a ticket (the default API key is `local-dev-api-key-change-me`):
 
 ```bash
@@ -51,7 +53,7 @@ curl -s http://localhost:7000/api/tickets/<id> -H "X-API-Key: local-dev-api-key-
 
 ### Option B: Node.js on your machine
 
-Requires Node.js 22+ and PostgreSQL 13+.
+Requires Node.js 22+ and PostgreSQL 13+ with the [pgvector](https://github.com/pgvector/pgvector) extension available (the Docker database and Render's PostgreSQL both include it; the migration enables it).
 
 ```bash
 npm install
@@ -75,6 +77,7 @@ npm run worker            # in a second terminal
 | `[[fake:rate-limit]]` | 429 with `Retry-After: 10` | Waits at least 10 s between attempts, then `failed` |
 | `[[fake:fatal]]` | The provider rejects the request (400) | `failed` immediately, no retries |
 | `[[fake:slow]]` | A 5-second reply | `triaged`, slowly |
+| `[[fake:no-embedding]]` | The embedding service is down | `triaged` as usual, just without a duplicate check |
 
 ### Using a real model
 
@@ -111,12 +114,12 @@ Do not set `PORT`: Render provides it. Set the health check path to `/api/health
 ## Running the tests
 
 ```bash
-npm test                  # everything (159 tests)
-npm run test:unit         # 131 tests, no database needed, under a second
-npm run test:integration  # 28 tests against a real PostgreSQL
+npm test                  # everything (190 tests)
+npm run test:unit         # 156 tests, no database needed, under a second
+npm run test:integration  # 34 tests against a real PostgreSQL
 ```
 
-The integration tests run when `TEST_DATABASE_URL` is set (it is in `env.example`, pointing at the Docker database), and are skipped otherwise. **Each test file creates its own throwaway PostgreSQL schema**, applies the real migrations to it, and drops it at the end, so the tests never touch the tables the app uses and are safe to run against a development database.
+The integration tests run when `TEST_DATABASE_URL` is set (it is in `env.example`, pointing at the Docker database, so start that first with `npm run db:up`), and are skipped otherwise. **Each test file creates its own throwaway PostgreSQL schema**, applies the real migrations to it, and drops it at the end, so the tests never touch the tables the app uses and are safe to run against a development database.
 
 What they cover, briefly:
 
@@ -124,6 +127,7 @@ What they cover, briefly:
 - **Retry logic:** retries show the model its previous reply and what was wrong; after 3 unusable replies the ticket goes to `needs_review`; temporary provider errors back off exponentially and respect `Retry-After`; permanent errors fail at once.
 - **Concurrency:** four simultaneous claims racing for 20 tickets never get the same one; a worker whose lease expired cannot overwrite the new owner's result; two real workers process a batch with exactly one model call per ticket.
 - **Cache:** identical text is served from the cache with no model call; a different model or prompt version is a miss; `needs_review` results are never cached.
+- **Duplicate detection:** the real pgvector search finds a follow-up's earlier ticket and ignores other customers, later or old tickets, other embedding models and tickets that are duplicates themselves; an embedding outage never blocks triage; the check finishes before the claim ends.
 - **Database guarantees:** PostgreSQL itself rejects an invalid result even if application code tried to save one.
 - **API:** status codes, validation messages, authentication, rate limiting, pagination (including rows created in the same microsecond), filters and usage totals.
 - **Providers:** request formats and the mapping of every HTTP failure, with `fetch` mocked, so no network or API key is needed.
@@ -140,6 +144,7 @@ What they cover, briefly:
     │                                 │  ◄── claim due tickets ────────────┤  FOR UPDATE SKIP LOCKED,
     │                                 │      (lease + lock_token)          │  2-minute lease
     │                                 │                                    │
+    │                                 │  ◄── similar recent ticket? ───────┤  embedding, same customer (alongside triage)
     │                                 │  ◄── cached result? ───────────────┤  same text + model + prompt
     │                                 │                                    │
     │                                 │                     no ──► model ──┤  validate, retry if unusable
@@ -217,12 +222,14 @@ Ticket and usage endpoints need an `X-API-Key` header. Health checks are public.
       "category": "billing", "priority": "high",
       "summary": "The customer was charged twice for the March invoice and wants a refund.",
       "source": "llm", "model": "openai/gpt-5-mini", "promptVersion": "v1", "triagedAt": "2026-11-30T17:49:02.160Z" },
-    "usage": { "modelCalls": 1, "inputTokens": 510, "outputTokens": 69 },
+    "duplicateOf": { "id": "9d1e7a52-0c4b-4f0e-9a51-6d2f3b8c7e10", "similarity": 0.896 },
+    "duplicates": [],
+    "usage": { "modelCalls": 2, "inputTokens": 538, "outputTokens": 69 },
     "attempts": 1, "nextAttemptAt": null, "lastError": null,
     "createdAt": "2026-11-30T17:49:00.376Z", "updatedAt": "2026-11-30T17:49:02.160Z" } }
 ```
 
-`triage` is `null` until the ticket is `triaged`. `source` is `llm` (the model answered) or `cache` (an identical earlier result was reused).
+`triage` is `null` until the ticket is `triaged`. `source` is `llm` (the model answered) or `cache` (an identical earlier result was reused). `duplicateOf` links a likely duplicate to the earlier ticket from the same customer (or is `null`); `duplicates` lists the later tickets linked to this one. `usage` counts every model call for the ticket, including its embedding.
 
 ### `GET /api/tickets`
 
@@ -231,10 +238,11 @@ Ticket and usage endpoints need an `X-API-Key` header. Health checks are public.
 | `status` | `pending`, `processing`, `triaged`, `needs_review`, `failed` |
 | `category` | `billing`, `technical`, `account`, `feedback`, `other` |
 | `priority` | `low`, `medium`, `high`, `urgent` |
+| `isDuplicate` | `true` (only likely duplicates) or `false` (hide them) |
 | `limit` | 1–100, default 20 |
 | `cursor` | `nextCursor` from the previous page |
 
-Returns `{ "items": [...], "nextCursor": "..." }`; `nextCursor` is `null` on the last page. Items leave out `body` and `usage` to keep pages small.
+Returns `{ "items": [...], "nextCursor": "..." }`; `nextCursor` is `null` on the last page. Items include `duplicateOf` but leave out `body`, `duplicates` and `usage` to keep pages small.
 
 ### `GET /api/usage/daily?days=7`
 
@@ -244,8 +252,10 @@ Returns `{ "items": [...], "nextCursor": "..." }`; `nextCursor` is `null` on the
 { "days": 7, "timezone": "UTC", "daily": [
   { "date": "2026-11-30", "modelCalls": 46, "inputTokens": 19343, "outputTokens": 918,
     "byOutcome": { "success": 39, "invalidOutput": 5, "transientError": 2, "permanentError": 0 },
-    "ticketsTriaged": 40, "fromCache": 6 } ] }
+    "embeddingCalls": 12, "ticketsTriaged": 40, "fromCache": 6, "duplicatesLinked": 3 } ] }
 ```
+
+`modelCalls` includes the embedding calls made for duplicate detection; `embeddingCalls` says how many of them there were.
 
 ### Errors
 
@@ -304,7 +314,7 @@ Jev cannot write the summary, so GPT-5 mini does that in parallel. Measured hone
 Six layers, each independent of the others:
 
 1. **Steer:** strict JSON Schema output, so most replies are valid to begin with.
-2. **Validate every reply** with Zod ([triage/outputSchema.js](triage/outputSchema.js)), whatever the provider claims. It must be JSON (a ```` ```json ```` fence is tolerated), `category` and `priority` must be in the allowed lists (only case and spacing are normalized, values are never guessed or mapped), and the summary must be non-empty, one line and at most 500 characters. Extra keys are dropped. Empty replies, refusals and truncated replies all fail here.
+2. **Validate every reply** with Zod ([triage/outputSchema.js](triage/outputSchema.js)), whatever the provider claims. It must be JSON (a ```` ```json ```` fence is tolerated), `category` and `priority` must be in the allowed lists (only case and spacing are normalized, values are never guessed or mapped), and the summary must be non-empty, one line and at most 500 characters. (Whether it is exactly one sentence is left to the prompt: counting sentences mechanically breaks on abbreviations like "e.g.", while the one-line and length checks catch any answer that runs on.) Extra keys are dropped. Empty replies, refusals and truncated replies all fail here.
 3. **Retry, then give up safely:** up to `TRIAGE_MAX_ATTEMPTS` (3) model calls; after that the ticket is marked `needs_review` with the reason, and **no result is stored**.
 4. **Providers can veto their own answer:** when Jev refuses a question or is not confident enough, the reply is treated as unusable and goes through the same retry path.
 5. **The database enforces it too** ([db/migrations/001_init.sql](db/migrations/001_init.sql)): `CHECK` constraints allow only the valid statuses, categories and priorities, and a ticket can only be `triaged` with a complete result (and no other ticket may have one). Even a bug in the application cannot store an invalid result; a test proves it.
@@ -375,12 +385,48 @@ A million a day is about 12 a second on average, perhaps 50 at peak. With 3-seco
 - **Scale workers horizontally**, for example 15 workers at concurrency 10. The claim query already makes that safe. Replace the 1-second polling with `LISTEN/NOTIFY` so idle workers wake immediately without polling.
 - **Separate the hot queue state from the ticket content.** Every status change rewrites the whole row, including a body of up to 10 KB. A narrow `triage_jobs` table (status, lease, attempts, next attempt) keeps those frequent updates small, with autovacuum tuned for it.
 - **Partition `tickets` and `llm_calls` by time** and set retention for `llm_calls`. Feed the daily usage report from a rollup table updated as calls are recorded, instead of aggregating raw rows on request.
+- **Keep duplicate search cheap.** It compares a ticket only with the same customer's recent tickets, through an index on `(customer_email, created_at)`, so it stays fast however large the table grows. If it ever had to search across all tickets, I would store embeddings in a fixed-size column and add a pgvector HNSW index for approximate nearest-neighbour search.
 - **Put PgBouncer in front of PostgreSQL** (transaction mode). The claim is a single statement, so it is compatible; migrations, which use a session lock, connect directly.
 - **Move the rate-limit counters to a shared store** such as Redis, since several API servers would each count separately, and set `trust proxy` behind the load balancer.
 - **Add a circuit breaker.** Today each ticket backs off on its own; at this volume an outage would mean thousands of tickets retrying independently. Workers should pause claiming when the provider's error rate spikes, and fall back to a second model.
 - **Control cost.** At about $0.35 per 1,000 tickets, GPT-5 mini costs around $350 a day. Classifying with Jev (about $27 a day) and generating the summary only when it is needed (when an agent opens the ticket, or in cheaper batches) would cut most of that. The cache also helps a lot when many customers send template messages.
 - **Watch it:** queue depth, age of the oldest pending ticket, p95 time to triage, `needs_review` and `failed` rates, cache hit rate and cost per day, with alerts.
 - **Only if PostgreSQL became the limit, which I would measure first**, move the queue to a dedicated system (SQS, Redis Streams). PostgreSQL with `SKIP LOCKED` handles thousands of jobs a second.
+
+### 8. Duplicate detection with embeddings
+
+A customer who gets no answer often writes again, in different words. The worker links such a follow-up to the earlier ticket, so agents handle the problem once.
+
+**How it works** ([duplicates/](duplicates/), [worker/queue.js](worker/queue.js)):
+
+1. The worker turns the ticket's subject and body into an **embedding**, a list of numbers that captures meaning, using `qwen/qwen3-embedding-8b` through OpenRouter (4,096 numbers, about $0.0000002 per ticket).
+2. pgvector finds the **most similar earlier ticket from the same customer** in the last `DUPLICATE_WINDOW_DAYS` (14) days, by cosine similarity, in one SQL query.
+3. If the similarity is at least `DUPLICATE_SIMILARITY_THRESHOLD`, the ticket is **linked** (`duplicate_of`, with the score). It is still triaged as usual, and never merged, closed or deleted: a person decides what to do with it.
+
+**Choosing the threshold.** I measured Qwen3 on sample tickets:
+
+| Compared with "I was charged twice for my March invoice, please refund…" | Similarity |
+|---|---|
+| A follow-up about the same problem | 0.90 |
+| The same problem in completely different words | 0.86 |
+| The same topic but a different problem ("change the address on my invoice") | 0.60 |
+| Unrelated tickets | 0.36–0.53 |
+
+The default of **0.80** sits in the gap. Scores differ between embedding models, so the threshold belongs to the model: change one, re-measure the other.
+
+**Design decisions:**
+
+- **Never in the way of triage.** The duplicate check runs *alongside* triage, not before it, and a failure (embedding service down, a database error) is logged and skipped: the ticket is triaged as usual. A ticket whose check failed has no embedding yet, so it is checked again if it is ever claimed again.
+- **Fenced like everything else.** The embedding and link are written with the same `lock_token` condition as the final status, and the worker waits for the check before ending the claim, so a stale worker cannot write a link either.
+- **Only the same model, only originals.** Embeddings from different models are never compared (their numbers mean different things), and only tickets that are not duplicates themselves are candidates, so links never form chains.
+- **Same customer only**, as the brief asks: the same problem reported by two different customers (for example during an outage) is still two cases, and each customer needs their own answer.
+- **No API key needed:** with `LLM_PROVIDER=fake`, a deterministic "feature hashing" embedder stands in. It only spots near-identical wording, but runs the whole path in tests and demos.
+
+**Trade-offs:**
+
+- **Two near-duplicates processed at the same moment may not be linked**: each is checked before the other's embedding is stored. Linking only ever points to an *earlier* ticket, so they can never link to each other twice. A periodic re-check would catch these.
+- **"Open" means recent.** Tickets have no closed state in this service, so the 14-day window stands in for "still open".
+- **The threshold is a judgement call**, measured on a handful of examples. With real data I would measure it properly on labelled pairs, and track how often agents unlink a suggested duplicate.
 
 ### Other trade-offs
 
@@ -403,6 +449,8 @@ Where the brief was open, I assumed:
 - **Times are UTC**, including the daily usage report.
 - **Provider 401, 402 and 404 errors are configuration problems** (bad key, no credits, wrong model), so tickets wait and retry rather than failing at once.
 - **When Jev's priority is evenly split, the more urgent level wins.**
+- **"The same customer" means the same email address**, compared after lowercasing.
+- **An "open" ticket is one from the last 14 days** (`DUPLICATE_WINDOW_DAYS`), since tickets have no closed state here.
 
 ---
 
@@ -413,15 +461,14 @@ Where the brief was open, I assumed:
 | Prompt-injection safety | Done: see [section 5](#5-prompt-injection-what-can-and-cannot-be-guaranteed) |
 | Usage tracking (per ticket and per day) | Done: `usage` on each ticket, `GET /api/usage/daily`, every call recorded in `llm_calls` |
 | Containerised setup, one command | Done: `docker compose up --build` |
-| Tests, especially validation and retries | Done: 159 tests |
+| Tests, especially validation and retries | Done: 190 tests |
 | API-key authentication and rate limiting | Done: `X-API-Key` (several keys allowed, for rotation), 30 submissions a minute per key |
 | A second model option | Done: Jev for category and priority, with a confidence threshold |
-| Duplicate detection with embeddings | Not done |
+| Duplicate detection with embeddings | Done: see [section 8](#8-duplicate-detection-with-embeddings) |
 | Suggested first reply | Not done |
 
-The brief asked for a clean, working core over a half-finished set of features, so I stopped there. How I would add the last two:
+The brief asked for a clean, working core over a half-finished set of features, so I stopped there. How I would add the last one:
 
-- **Duplicate detection:** add the `pgvector` extension and an `embedding` column; compute the embedding in the worker after triage; look for open tickets from the same customer in the last few days with cosine similarity above a threshold; store the link in a `duplicate_of` column and show it in the API. The threshold would need tuning on real data, and a near-duplicate should be linked, never merged automatically.
 - **Suggested first reply:** a separate step after triage, so a slow or failing reply never delays triage, stored in a `suggested_reply` column, generated from the ticket and its triage result, and always shown to the agent as a draft, never sent automatically.
 
 ---
@@ -448,6 +495,10 @@ All settings come from environment variables (`.env` locally). Everything has a 
 | `LLM_MAX_TOKENS` | `2000` | Output limit per call (includes reasoning tokens) |
 | `JEV_MODEL` | `typesafe/jev-1.14` | Pinned Jev version |
 | `JEV_MIN_CONFIDENCE` | `0.5` | Below this, the ticket goes to `needs_review` |
+| `DUPLICATE_DETECTION` | `true` | `false` turns duplicate detection off |
+| `OPENROUTER_EMBEDDING_MODEL` | `qwen/qwen3-embedding-8b` | Embedding model for `openrouter` and `jev` (the fake provider uses a fake embedder) |
+| `DUPLICATE_SIMILARITY_THRESHOLD` | `0.8` | Cosine similarity needed to link two tickets |
+| `DUPLICATE_WINDOW_DAYS` | `14` | How far back to look for the earlier ticket |
 | `WORKER_CONCURRENCY` | `5` | Tickets one worker processes at once |
 | `WORKER_POLL_INTERVAL_MS` | `1000` | How often an idle worker looks for work |
 | `WORKER_LEASE_SECONDS` | `120` | How long a claimed ticket stays reserved |
@@ -476,8 +527,11 @@ triage/                    everything about asking the model
   triageTicket.js            ask, validate, retry with feedback, or needs_review
   errors.js                  invalid output vs temporary vs permanent failure
   providers/                 fake, OpenRouter (GPT-5 mini), Jev
+duplicates/                duplicate detection
+  embedders.js               fake and OpenRouter embedders
+  checkForDuplicate.js       embed, find the most similar earlier ticket, link it
 worker/                    the background worker
-  queue.js                   claim, lease, fenced writes, retries, cache, usage (SQL)
+  queue.js                   claim, lease, fenced writes, retries, cache, duplicates, usage (SQL)
   processTicket.js           one ticket from claim to final state
   worker.js, index.js        the polling loop and its process
   backoff.js, config.js

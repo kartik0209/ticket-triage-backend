@@ -12,6 +12,8 @@ describe("loadWorkerConfig", () => {
       maxOutputAttempts: 3,
       retryBaseDelayMs: 5000,
       retryMaxDelayMs: 600_000,
+      duplicateThreshold: 0.8,
+      duplicateWindowDays: 14,
     });
   });
 

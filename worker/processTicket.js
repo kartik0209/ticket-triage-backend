@@ -1,6 +1,7 @@
 const { triageTicket } = require("../triage/triageTicket");
 const { PROMPT_VERSION } = require("../triage/prompt");
 const { TriageError, PermanentProviderError } = require("../triage/errors");
+const { checkForDuplicate } = require("../duplicates/checkForDuplicate");
 const { computeRetryDelayMs } = require("./backoff");
 const queue = require("./queue");
 
@@ -9,8 +10,12 @@ const queue = require("./queue");
  * triaged, needs_review, failed, or back in pending with a retry time.
  * If this throws (e.g. the database is down), the ticket keeps its lease until
  * it expires, then another claim picks it up, so it is never lost.
+ *
+ * With an `embedder`, a duplicate check runs alongside triage. It never fails
+ * the ticket, and it finishes before the claim ends, because its write is
+ * fenced by the same lease as the final status.
  */
-const processTicket = async (ticket, { provider, config, logger }) => {
+const processTicket = async (ticket, { provider, embedder = null, config, logger }) => {
   const log = logger.child({ ticketId: ticket.id, attempt: ticket.attempts });
 
   // A ticket whose lease keeps expiring (it hangs or crashes the worker) must not loop forever
@@ -20,6 +25,11 @@ const processTicket = async (ticket, { provider, config, logger }) => {
     return;
   }
 
+  // Started now, awaited before any write that ends the claim (it never rejects)
+  const duplicateCheck = embedder && !ticket.has_embedding
+    ? checkForDuplicate(ticket, { embedder, config, log })
+    : Promise.resolve(null);
+
   // Same text, same model, same prompt version already triaged: reuse it, no model call
   const cached = await queue.findCachedResult({
     contentHash: ticket.content_hash,
@@ -28,6 +38,7 @@ const processTicket = async (ticket, { provider, config, logger }) => {
   });
 
   if (cached) {
+    await duplicateCheck;
     const saved = await queue.markTriaged(ticket, {
       result: cached,
       source: "cache",
@@ -62,9 +73,12 @@ const processTicket = async (ticket, { provider, config, logger }) => {
       onCall: recordCall,
     });
   } catch (err) {
+    await duplicateCheck;
     await handleProviderError(ticket, err, { config, log });
     return;
   }
+
+  await duplicateCheck;
 
   let saved;
   if (outcome.outcome === "triaged") {

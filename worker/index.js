@@ -9,6 +9,7 @@ dotenv.config({ path: path.resolve(process.cwd(), ".env"), quiet: true });
 const { pool, connectDB } = require("../config/dbConfig");
 const { logger } = require("../config/logger");
 const { createProvider } = require("../triage/providers");
+const { createEmbedder } = require("../duplicates/embedders");
 const { loadWorkerConfig } = require("./config");
 const { createWorker } = require("./worker");
 
@@ -17,9 +18,10 @@ const SHUTDOWN_TIMEOUT_MS = 30_000;
 const start = async () => {
   const config = loadWorkerConfig(process.env);
   const provider = createProvider(process.env);
+  const embedder = createEmbedder(process.env); // null when DUPLICATE_DETECTION=false
   await connectDB();
 
-  const worker = createWorker({ provider, config, logger });
+  const worker = createWorker({ provider, embedder, config, logger });
 
   let stopping = false;
   const shutdown = (signal) => {

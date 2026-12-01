@@ -33,7 +33,8 @@ const claimTickets = async (limit, leaseSeconds) => {
        FOR UPDATE SKIP LOCKED
      ) AS due
      WHERE t.id = due.id
-     RETURNING t.id, t.subject, t.body, t.content_hash, t.attempts, t.lock_token`,
+     RETURNING t.id, t.subject, t.body, t.content_hash, t.attempts, t.lock_token,
+               (t.embedding IS NOT NULL) AS has_embedding`,
     [limit, leaseSeconds]
   );
   return rows;
@@ -98,6 +99,45 @@ const markTriaged = async (ticket, { result, source, model, promptVersion }) => 
   return rows[0].saved === 1;
 };
 
+/**
+ * The most similar earlier ticket from the same customer within the last
+ * `windowDays`, with its cosine similarity (0 to 1), or null. Only embeddings
+ * from the same model are compared, and only original tickets (not themselves
+ * duplicates) are candidates, so links never form chains.
+ */
+const findMostSimilarEarlierTicket = async ({ ticketId, embedding, model, windowDays }) => {
+  const { rows } = await pool.query(
+    `WITH this AS (SELECT customer_email, created_at FROM tickets WHERE id = $1)
+     SELECT candidate.id, 1 - (candidate.embedding <=> $2::vector) AS similarity
+     FROM tickets AS candidate, this
+     WHERE candidate.customer_email = this.customer_email
+       AND candidate.id <> $1
+       AND candidate.created_at < this.created_at
+       AND candidate.created_at >= this.created_at - make_interval(days => $4)
+       AND candidate.embedding_model = $3
+       AND candidate.embedding IS NOT NULL
+       AND candidate.duplicate_of IS NULL
+     ORDER BY candidate.embedding <=> $2::vector
+     LIMIT 1`,
+    [ticketId, JSON.stringify(embedding), model, windowDays]
+  );
+  return rows[0] ? { id: rows[0].id, similarity: Number(rows[0].similarity) } : null;
+};
+
+/**
+ * Stores the ticket's embedding and, when a duplicate was found, the link to
+ * it. Fenced by the lease like every other write made during a claim.
+ */
+const saveDuplicateCheck = async (ticket, { embedding, model, duplicateOf = null, similarity = null }) => {
+  const { rowCount } = await pool.query(
+    `UPDATE tickets
+     SET embedding = $3::vector, embedding_model = $4, duplicate_of = $5, duplicate_similarity = $6
+     WHERE id = $1 AND lock_token = $2 AND status = 'processing'`,
+    [ticket.id, ticket.lock_token, JSON.stringify(embedding), model, duplicateOf, similarity]
+  );
+  return rowCount === 1;
+};
+
 const markNeedsReview = (ticket, reason) =>
   finishClaim(ticket, "status = 'needs_review', last_error = $3", [shorten(reason)]);
 
@@ -112,13 +152,13 @@ const scheduleRetry = (ticket, delayMs, reason) =>
     [delayMs / 1000, shorten(reason)]
   );
 
-/** One row per model call, for usage tracking. */
-const recordLlmCall = async ({ ticketId, provider, model, promptVersion, call }) => {
+/** One row per model call, for usage tracking. `purpose` is 'triage' or 'embedding'. */
+const recordLlmCall = async ({ ticketId, provider, model, promptVersion = null, purpose = "triage", call }) => {
   await pool.query(
     `INSERT INTO llm_calls
        (ticket_id, provider, model, served_model, prompt_version, outcome,
-        input_tokens, output_tokens, latency_ms, error)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        input_tokens, output_tokens, latency_ms, error, purpose)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
     [
       ticketId,
       provider,
@@ -130,6 +170,7 @@ const recordLlmCall = async ({ ticketId, provider, model, promptVersion, call })
       call.outputTokens ?? null,
       call.latencyMs ?? null,
       call.error ? shorten(call.error) : null,
+      purpose,
     ]
   );
 };
@@ -138,6 +179,8 @@ module.exports = {
   claimTickets,
   findCachedResult,
   markTriaged,
+  findMostSimilarEarlierTicket,
+  saveDuplicateCheck,
   markNeedsReview,
   markFailed,
   scheduleRetry,

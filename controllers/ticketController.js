@@ -19,6 +19,10 @@ const formatTicket = (row, { includeBody = true } = {}) => ({
       triagedAt: row.triaged_at,
     }
     : null,
+  // A likely duplicate of an earlier ticket from the same customer
+  duplicateOf: row.duplicate_of ? { id: row.duplicate_of, similarity: row.duplicate_similarity } : null,
+  // Later tickets linked to this one (single-ticket query only)
+  ...(row.duplicate_ids !== undefined && { duplicates: row.duplicate_ids }),
   // Only the single-ticket query loads usage; the list leaves it out to stay cheap
   ...(row.model_calls !== undefined && {
     usage: { modelCalls: row.model_calls, inputTokens: row.input_tokens, outputTokens: row.output_tokens },

@@ -2,10 +2,12 @@ const { pool } = require("../config/dbConfig");
 const { computeContentHash } = require("../utils/contentHash");
 const { encodeCursor } = require("../utils/cursor");
 
-// Columns callers may see. Queue internals (lock_token, locked_until, content_hash) stay private.
+// Columns callers may see. Queue internals (lock_token, locked_until, content_hash)
+// and the embedding itself stay private.
 const TICKET_COLUMNS = `
   id, subject, body, customer_email, status,
   category, priority, summary, triage_source, triage_model, prompt_version, triaged_at,
+  duplicate_of, duplicate_similarity,
   attempts, next_attempt_at, last_error, created_at, updated_at`;
 
 /**
@@ -22,10 +24,15 @@ const createTicket = async ({ subject, body, customerEmail }) => {
   return rows[0];
 };
 
-/** One ticket, plus its model usage (calls and tokens, including failed calls). */
+/**
+ * One ticket, plus its model usage (calls and tokens, including failed calls)
+ * and the later tickets linked to it as likely duplicates.
+ */
 const getTicketById = async (id) => {
   const { rows } = await pool.query(
-    `SELECT ${TICKET_COLUMNS}, usage.model_calls, usage.input_tokens, usage.output_tokens
+    `SELECT ${TICKET_COLUMNS}, usage.model_calls, usage.input_tokens, usage.output_tokens,
+            (SELECT coalesce(array_agg(later.id ORDER BY later.created_at), '{}')
+             FROM tickets AS later WHERE later.duplicate_of = tickets.id) AS duplicate_ids
      FROM tickets
      LEFT JOIN LATERAL (
        SELECT count(*)::int AS model_calls,
@@ -45,7 +52,7 @@ const getTicketById = async (id) => {
  * (created_at, id): each page continues after the last row of the previous
  * one, so pages stay fast and stable while new tickets keep arriving.
  */
-const listTickets = async ({ status, category, priority, limit, cursor }) => {
+const listTickets = async ({ status, category, priority, isDuplicate, limit, cursor }) => {
   const conditions = [];
   const params = [];
   // Adds a value to the parameter list and returns its placeholder ($1, $2, ...)
@@ -57,6 +64,7 @@ const listTickets = async ({ status, category, priority, limit, cursor }) => {
   if (status) conditions.push(`status = ${param(status)}`);
   if (category) conditions.push(`category = ${param(category)}`);
   if (priority) conditions.push(`priority = ${param(priority)}`);
+  if (isDuplicate !== undefined) conditions.push(isDuplicate ? "duplicate_of IS NOT NULL" : "duplicate_of IS NULL");
   if (cursor) {
     conditions.push(`(created_at, id) < (${param(cursor.createdAt)}::timestamptz, ${param(cursor.id)}::uuid)`);
   }
